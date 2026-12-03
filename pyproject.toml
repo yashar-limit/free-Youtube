@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "youtube-free"
+version = "1.0.0"
+description = "YouTube-free: open-source desktop audio/video downloader for Linux (no limits, no payment)"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "YouTube-free Contributors" }]
+license = { text = "GPL-3.0-or-later" }
+dependencies = [
+    "yt-dlp>=2024.04.09",
+    "PyQt6>=6.6.0",
+]
+
+[project.scripts]
+youtube-free = "youtube_free.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/youtube_free"]
