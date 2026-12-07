@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "youtube-free"
-version = "1.0.0"
+version = "1.1.0"
 description = "YouTube-free: open-source desktop audio/video downloader for Linux (no limits, no payment)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,8 +15,19 @@ dependencies = [
     "PyQt6>=6.6.0",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=7.4"]
+
 [project.scripts]
 youtube-free = "youtube_free.main:main"
 
+[project.gui-scripts]
+youtube-free-gui = "youtube_free.main:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/youtube_free"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

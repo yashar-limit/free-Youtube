@@ -6,6 +6,39 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+QUEUED = "queued"
+DOWNLOADING = "downloading"
+PAUSED = "paused"
+COMPLETED = "completed"
+ERROR = "error"
+CANCELLED = "cancelled"
+
+FINISHED_STATES = (COMPLETED, CANCELLED, ERROR)
+
+
+def human_duration(seconds: Optional[float]) -> str:
+    """Format seconds as ``1:02:03`` / ``2:03``."""
+    if not seconds or seconds < 0:
+        return ""
+    seconds = int(seconds)
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def human_size(num_bytes: Optional[float]) -> str:
+    """Format a byte count as ``12.3 MB``."""
+    if not num_bytes or num_bytes < 0:
+        return ""
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
 
 @dataclass
 class MediaInfo:
@@ -30,13 +63,7 @@ class MediaInfo:
 
     @property
     def duration_str(self) -> str:
-        if not self.duration:
-            return ""
-        h, rem = divmod(self.duration, 3600)
-        m, s = divmod(rem, 60)
-        if h:
-            return f"{h}:{m:02d}:{s:02d}"
-        return f"{m}:{s:02d}"
+        return human_duration(self.duration)
 
 
 @dataclass
@@ -46,7 +73,7 @@ class DownloadItem:
     id: str
     url: str
     title: str = ""
-    status: str = "queued"  # queued, downloading, paused, completed, error, cancelled
+    status: str = QUEUED
     progress: float = 0.0
     total_bytes: Optional[int] = None
     downloaded_bytes: int = 0
@@ -64,11 +91,15 @@ class DownloadItem:
 
     @property
     def progress_percent(self) -> float:
-        return self.progress * 100.0
+        return min(self.progress, 1.0) * 100.0
 
     @property
     def elapsed(self) -> float:
         if not self.started_at:
             return 0.0
         end = self.finished_at or time.time()
-        return end - self.started_at
+        return max(0.0, end - self.started_at)
+
+    @property
+    def is_finished(self) -> bool:
+        return self.status in FINISHED_STATES
