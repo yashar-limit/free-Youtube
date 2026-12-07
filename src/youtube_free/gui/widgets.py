@@ -68,12 +68,17 @@ class MetroRow(QWidget):
     """A single download row in the queue.
 
     Updates are diffed so the refresh only touches widgets that changed, and
-    colours come from the shared stylesheet so rows stay cheap to build.
+    colours come from the shared stylesheet so rows stay cheap to build. A row
+    can be re-bound to another item, which is what the virtual queue does when
+    the user scrolls.
     """
 
     def __init__(self, item, on_toggle, on_retry, on_remove, parent=None):
         super().__init__(parent)
         self.item = item
+        self._on_toggle = on_toggle
+        self._on_retry = on_retry
+        self._on_remove = on_remove
         self.setObjectName("metroRow")
         self.setFixedHeight(72)
 
@@ -111,14 +116,14 @@ class MetroRow(QWidget):
 
         self.btn = GhostButton("⏸")
         self.btn.setFixedSize(32, 32)
-        self.btn.clicked.connect(lambda: on_toggle(item.id))
+        self.btn.clicked.connect(self._click_toggle)
         lay.addWidget(self.btn)
 
         self.retry_btn = GhostButton("⟳")
         self.retry_btn.setFixedSize(30, 30)
         self.retry_btn.setToolTip("Retry download")
         self.retry_btn.hide()
-        self.retry_btn.clicked.connect(lambda: on_retry(item.id))
+        self.retry_btn.clicked.connect(self._click_retry)
         lay.addWidget(self.retry_btn)
 
         self.remove_btn = QPushButton("×")
@@ -126,13 +131,34 @@ class MetroRow(QWidget):
         self.remove_btn.setFixedSize(26, 26)
         self.remove_btn.setToolTip("Remove from queue")
         self.remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.remove_btn.clicked.connect(lambda: on_remove(item.id))
+        self.remove_btn.clicked.connect(self._click_remove)
         lay.addWidget(self.remove_btn)
 
         self._state: tuple | None = None
-        self.update_from_item(item)
+        if item is not None:
+            self.update_from_item(item)
+
+    # -- interaction
+
+    def _click_toggle(self) -> None:
+        if self.item is not None:
+            self._on_toggle(self.item.id)
+
+    def _click_retry(self) -> None:
+        if self.item is not None:
+            self._on_retry(self.item.id)
+
+    def _click_remove(self) -> None:
+        if self.item is not None:
+            self._on_remove(self.item.id)
 
     # -- rendering
+
+    def bind(self, item) -> None:
+        """Point this row at *item* (used when a virtual row is recycled)."""
+        self.item = item
+        self._state = None
+        self.update_from_item(item)
 
     def _elided(self, text: str, width: int = 380) -> str:
         metrics = QFontMetrics(self.title.font())
@@ -172,8 +198,9 @@ class MetroRow(QWidget):
         if state == self._state:
             return
         self._state = state
-        if self.title.text() != self._elided(item.title or item.url):
-            self.title.setText(self._elided(item.title or item.url))
+        title = self._elided(item.title or item.url)
+        if self.title.text() != title:
+            self.title.setText(title)
             self.title.setToolTip(item.title or item.url)
         self.sub.setText(self._subtitle())
         self.progress.setValue(int(min(item.progress, 1.0) * 100))
@@ -205,3 +232,108 @@ class MetroRow(QWidget):
             self.btn.setToolTip("Restart")
         self.retry_btn.setVisible(status == "error")
         self.setToolTip(item.error if status == "error" and item.error else "")
+
+
+class VirtualQueue(QWidget):
+    """A queue view that only creates the rows currently on screen.
+
+    Every row has the same height, so the visible window can be computed from
+    the scroll offset. A handful of rows are recycled instead of building one
+    widget per item: restoring 600 downloads and switching themes then cost the
+    same as restoring 15.
+    """
+
+    ROW_HEIGHT = 72
+
+    def __init__(self, on_toggle, on_retry, on_remove, parent=None):
+        super().__init__(parent)
+        self.setObjectName("queueContainer")
+        self._on_toggle = on_toggle
+        self._on_retry = on_retry
+        self._on_remove = on_remove
+        self._items: list = []
+        self._ids: list[str] = []
+        self._rows: list[MetroRow] = []
+        self._bound: dict[str, MetroRow] = {}
+        self._free: list[MetroRow] = []
+        self._first = -1
+        self._last = -1
+        self._scroll = None
+
+    def attach(self, scroll_area) -> None:
+        self._scroll = scroll_area
+        scroll_area.verticalScrollBar().valueChanged.connect(self._update_visible)
+
+    def items(self) -> list:
+        return list(self._items)
+
+    def set_items(self, items) -> None:
+        items = list(items)
+        ids = [item.id for item in items]
+        if ids == self._ids:
+            self._items = items
+            self._refresh_rows()
+            return
+        self._items = items
+        self._ids = ids
+        for row in self._bound.values():
+            self._free.append(row)
+        self._bound.clear()
+        height = len(items) * self.ROW_HEIGHT
+        if self.height() != height:
+            self.setFixedHeight(height)
+        self._update_visible(force=True)
+
+    def remove(self, item_id: str) -> None:
+        if item_id in self._ids:
+            self.set_items([item for item in self._items if item.id != item_id])
+
+    def _viewport_size(self) -> tuple[int, int]:
+        if self._scroll is None:
+            return self.width(), self.height()
+        viewport = self._scroll.viewport()
+        return viewport.width(), viewport.height()
+
+    def _update_visible(self, *_args, force: bool = False) -> None:
+        top = self._scroll.verticalScrollBar().value() if self._scroll is not None else 0
+        width, height = self._viewport_size()
+        first = max(0, top // self.ROW_HEIGHT)
+        last = min(len(self._items), first + max(1, height // self.ROW_HEIGHT) + 2)
+        if not force and (first, last) == (self._first, self._last):
+            self._refresh_rows()
+            return
+        self._first, self._last = first, last
+        needed = self._items[first:last]
+        needed_ids = {item.id for item in needed}
+        # Only rows whose item scrolled out are recycled; the rest just move.
+        for item_id in list(self._bound):
+            if item_id not in needed_ids:
+                self._free.append(self._bound.pop(item_id))
+        for index, item in enumerate(needed):
+            row = self._bound.get(item.id)
+            if row is None:
+                if self._free:
+                    row = self._free.pop()
+                else:
+                    row = MetroRow(None, self._on_toggle, self._on_retry, self._on_remove, self)
+                    self._rows.append(row)
+                row.bind(item)
+                self._bound[item.id] = row
+            else:
+                row.update_from_item(item)
+            top = (first + index) * self.ROW_HEIGHT
+            if row.y() != top or row.width() != width:
+                row.setGeometry(0, top, width, self.ROW_HEIGHT)
+            row.show()
+        for row in self._free:
+            row.hide()
+
+    def _refresh_rows(self) -> None:
+        for item in self._items[self._first : self._last]:
+            row = self._bound.get(item.id)
+            if row is not None:
+                row.update_from_item(item)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._update_visible(force=True)

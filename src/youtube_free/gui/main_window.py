@@ -34,7 +34,7 @@ from PyQt6.QtWidgets import (
 from .. import config as cfg
 from ..downloader import DownloadEngine
 from ..models import DownloadItem, MediaInfo
-from .widgets import Card, GhostButton, MetroRow, PrimaryButton, SectionLabel
+from .widgets import Card, GhostButton, PrimaryButton, SectionLabel, VirtualQueue
 
 PAGES = {"dashboard": 0, "search": 1, "queue": 2, "settings": 3}
 THUMB_CACHE: dict[str, bytes] = {}
@@ -95,7 +95,6 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.engine = engine
         self.settings = settings
-        self._rows: dict[str, MetroRow] = {}
         self._notified: set[str] = set()
         self._results: list[MediaInfo] = []
         self._current_info: MediaInfo | None = None
@@ -116,6 +115,12 @@ class MainWindow(QMainWindow):
         self._boot_timer.setSingleShot(True)
         self._boot_timer.timeout.connect(self._restore_queue)
         self._boot_timer.start(0)
+        # Starting the restored downloads imports yt-dlp and opens sockets; keep
+        # that off the first frames so the window is interactive immediately.
+        self._start_timer = QTimer(self)
+        self._start_timer.setSingleShot(True)
+        self._start_timer.timeout.connect(self.engine.schedule)
+        self._start_timer.start(600)
 
         self._timer = QTimer(self)
         self._timer.setInterval(700)
@@ -312,13 +317,9 @@ class MainWindow(QMainWindow):
         self.queue_scroll = QScrollArea()
         self.queue_scroll.setWidgetResizable(True)
         self.queue_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.queue_container = QWidget()
-        self.queue_container.setObjectName("queueContainer")
-        self.queue_layout = QVBoxLayout(self.queue_container)
-        self.queue_layout.setContentsMargins(0, 0, 0, 0)
-        self.queue_layout.setSpacing(0)
-        self.queue_layout.addStretch()
-        self.queue_scroll.setWidget(self.queue_container)
+        self.queue_view = VirtualQueue(self._on_toggle, self._on_retry, self._on_remove)
+        self.queue_scroll.setWidget(self.queue_view)
+        self.queue_view.attach(self.queue_scroll)
         layout.addWidget(self.queue_scroll, stretch=1)
 
         ctrl = QHBoxLayout()
@@ -436,47 +437,28 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ queue
 
     def _restore_queue(self) -> None:
-        # Bulk insert with repaints suppressed: each row otherwise recalculates
-        # the container size hints, which made restoring large queues crawl.
-        self.queue_container.setUpdatesEnabled(False)
-        try:
-            for item in self.engine.load_queue():
-                self._add_row(item)
-        finally:
-            self.queue_container.setUpdatesEnabled(True)
-        self.queue_layout.activate()
-        self.engine.schedule()
+        # The queue is virtualised, so this only materialises the rows that fit
+        # on screen; a thousand restored downloads cost the same as five.
+        self.queue_view.set_items(self.engine.load_queue())
         self._sync_rows()
 
-    def _add_row(self, item: DownloadItem) -> None:
-        if item.id in self._rows:
-            return
-        row = MetroRow(item, self._on_toggle, self._on_retry, self._on_remove)
-        self.queue_layout.insertWidget(self.queue_layout.count() - 1, row)
-        self._rows[item.id] = row
-
     def _drop_row(self, item_id: str) -> None:
-        row = self._rows.pop(item_id, None)
-        if row is not None:
-            self.queue_layout.removeWidget(row)
-            row.deleteLater()
+        self.queue_view.remove(item_id)
+        self._sync_summary()
 
     def _sync_rows(self) -> None:
-        items = {item.id: item for item in self.engine.all_items()}
-        for item_id in list(self._rows):
-            if item_id not in items:
-                self._drop_row(item_id)
-        for item_id, item in items.items():
-            self._add_row(item)
-            row = self._rows.get(item_id)
-            if row is not None:
-                row.update_from_item(item)
-            if item.status == "completed" and item_id not in self._notified:
-                self._notified.add(item_id)
+        items = self.engine.all_items()
+        self.queue_view.set_items(items)
+        for item in items:
+            if item.status == "completed" and item.id not in self._notified:
+                self._notified.add(item.id)
                 self._notify(item)
+        self._sync_summary()
 
-        active = sum(1 for item in items.values() if item.status == "downloading")
-        done = sum(1 for item in items.values() if item.status == "completed")
+    def _sync_summary(self) -> None:
+        items = self.queue_view.items()
+        active = sum(1 for item in items if item.status == "downloading")
+        done = sum(1 for item in items if item.status == "completed")
         summary = f"{len(items)} item(s) · {active} downloading · {done} completed" if items else "empty"
         if self.queue_summary.text() != summary:
             self.queue_summary.setText(summary)
@@ -680,9 +662,11 @@ class MainWindow(QMainWindow):
             self.settings["window_geometry"] = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
         except (ValueError, TypeError):
             pass
+        self._timer.stop()
+        self._boot_timer.stop()
+        self._start_timer.stop()
         self.engine.save_queue()
         cfg.save_settings(self.settings)
-        self._timer.stop()
         super().closeEvent(event)
 
 

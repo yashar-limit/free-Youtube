@@ -8,9 +8,6 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-import yt_dlp
-from yt_dlp.utils import DownloadCancelled, DownloadError
-
 from . import config as cfg
 from .models import (
     CANCELLED,
@@ -22,6 +19,30 @@ from .models import (
     DownloadItem,
     MediaInfo,
 )
+
+
+_YTDLP = None
+
+
+def _ytdlp():
+    """Import yt-dlp on first use.
+
+    Fetching it costs ~230 ms, which used to delay the first window frame; the
+    GUI now only pays it when a download or a metadata lookup actually starts
+    (always on a worker thread).
+    """
+    global _YTDLP
+    if _YTDLP is None:
+        import yt_dlp as module
+
+        _YTDLP = module
+    return _YTDLP
+
+
+def _ytdlp_errors() -> tuple[type[Exception], type[Exception]]:
+    from yt_dlp.utils import DownloadCancelled, DownloadError
+
+    return DownloadCancelled, DownloadError
 
 
 class DownloadEngine:
@@ -110,7 +131,7 @@ class DownloadEngine:
     def _progress_hook(self, item_id: str, data: dict) -> None:
         if item_id in self._stop_requested:
             # Raising from a progress hook is how yt-dlp aborts the transfer.
-            raise DownloadCancelled(item_id)
+            raise _ytdlp_errors()[0](item_id)
         status = data.get("status")
         if status not in ("downloading", "finished"):
             return
@@ -140,7 +161,7 @@ class DownloadEngine:
 
     def _postprocessor_hook(self, item_id: str, data: dict) -> None:
         if item_id in self._stop_requested:
-            raise DownloadCancelled(item_id)
+            raise _ytdlp_errors()[0](item_id)
         info = data.get("info_dict") or {}
         filepath = info.get("filepath") or info.get("_filename")
         if not filepath:
@@ -215,10 +236,10 @@ class DownloadEngine:
         opts = {"quiet": True, "no_warnings": True, "extract_flat": False, "socket_timeout": 30}
         if self.cookies_file and Path(self.cookies_file).exists():
             opts["cookiefile"] = self.cookies_file
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with _ytdlp().YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if not info:
-            raise DownloadError(f"No media found at {url}")
+            raise _ytdlp_errors()[1](f"No media found at {url}")
         return self._info_to_media(info)
 
     def search(self, query: str, limit: int = 10) -> list[MediaInfo]:
@@ -230,7 +251,7 @@ class DownloadEngine:
             "socket_timeout": 30,
             "playlist_items": f"1-{max(1, limit)}",
         }
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with _ytdlp().YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"ytsearch{max(1, limit)}:{query}", download=False)
         results: list[MediaInfo] = []
         for entry in (info or {}).get("entries") or []:
@@ -355,12 +376,13 @@ class DownloadEngine:
         self._emit_status(item)
 
         error_message = ""
+        cancelled, download_error = _ytdlp_errors()
         try:
-            with yt_dlp.YoutubeDL(self._build_ydl_opts(item)) as ydl:
+            with _ytdlp().YoutubeDL(self._build_ydl_opts(item)) as ydl:
                 ydl.download([item.url])
-        except DownloadCancelled:
+        except cancelled:
             pass
-        except DownloadError as exc:
+        except download_error as exc:
             error_message = str(exc)
         except Exception as exc:  # noqa: BLE001 - report every failure to the UI
             error_message = str(exc) or exc.__class__.__name__
