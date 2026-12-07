@@ -123,7 +123,9 @@ class MainWindow(QMainWindow):
         self._start_timer.start(600)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(700)
+        # 5 Hz keeps progress bars, speeds and ETA moving by eye; a full tick
+        # costs ~0.3 ms because the queue view only touches the visible rows.
+        self._timer.setInterval(200)
         self._timer.timeout.connect(self._sync_rows)
         self._timer.start()
 
@@ -658,10 +660,19 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        # Read the geometry before hiding (hide() resets the window state to
+        # normal, which would forget a maximised window), then take the window off
+        # screen before persisting: writing the queue does an atomic write plus
+        # fsync (~20 ms for a large queue) and it must not look like a frozen
+        # window on the way out.
         try:
-            self.settings["window_geometry"] = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
+            geometry = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
         except (ValueError, TypeError):
-            pass
+            geometry = None
+        self.hide()
+        QApplication.processEvents()
+        if geometry is not None:
+            self.settings["window_geometry"] = geometry
         self._timer.stop()
         self._boot_timer.stop()
         self._start_timer.stop()
