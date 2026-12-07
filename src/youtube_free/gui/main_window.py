@@ -104,10 +104,18 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(cfg.APP_DISPLAY_NAME)
         self.resize(1100, 720)
-        self._build_ui()
+        # Apply the stylesheet before building the tree: children then pick it up
+        # when they are created instead of forcing a second full re-polish.
         self._apply_theme(self.settings.get("theme", cfg.DEFAULT_THEME))
+        self._build_ui()
         self._restore_geometry()
-        self._restore_queue()
+        # Restoring the queue can mean hundreds of rows; do it once the window is
+        # on screen so opening the app never waits for it. The timer is a child
+        # of the window, so closing early cancels it.
+        self._boot_timer = QTimer(self)
+        self._boot_timer.setSingleShot(True)
+        self._boot_timer.timeout.connect(self._restore_queue)
+        self._boot_timer.start(0)
 
         self._timer = QTimer(self)
         self._timer.setInterval(700)
@@ -135,14 +143,14 @@ class MainWindow(QMainWindow):
 
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(220)
-        sidebar.setStyleSheet("background: #0f172a;")
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(16, 24, 16, 16)
         layout.setSpacing(10)
 
         logo = QLabel("YouTube<br><span style='color:#94a3b8;font-size:11px'>free downloader</span>")
-        logo.setStyleSheet("color: white; font-size: 20px; font-weight: 800;")
+        logo.setObjectName("logo")
         layout.addWidget(logo)
         layout.addSpacing(8)
 
@@ -154,15 +162,10 @@ class MainWindow(QMainWindow):
             ("settings", "⚙  Settings"),
         ):
             button = QPushButton(text)
+            button.setObjectName("navButton")
             button.setCheckable(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setFixedHeight(40)
-            button.setStyleSheet(
-                "QPushButton { background: transparent; color: #cbd5e1; border: none; "
-                "border-radius: 8px; text-align: left; padding: 0 14px; font-size: 13px; font-weight: 600; }"
-                "QPushButton:hover { background: #1e293b; color: white; }"
-                "QPushButton:checked { background: #3b82f6; color: white; }"
-            )
             button.clicked.connect(lambda _=False, page=name: self._set_page(page))
             layout.addWidget(button)
             self.nav_buttons[name] = button
@@ -200,14 +203,10 @@ class MainWindow(QMainWindow):
 
         row = QHBoxLayout()
         self.audio_chk = QPushButton("🎵 Audio only")
+        self.audio_chk.setObjectName("audioToggle")
         self.audio_chk.setCheckable(True)
         self.audio_chk.setCursor(Qt.CursorShape.PointingHandCursor)
         self.audio_chk.setFixedHeight(40)
-        self.audio_chk.setStyleSheet(
-            "QPushButton { background: #eef2f7; border: 1px solid #cbd5e1; border-radius: 8px; "
-            "color: #334155; font-weight: 600; padding: 0 14px; }"
-            "QPushButton:checked { background: #dbeafe; color: #2563eb; border-color: #3b82f6; }"
-        )
         self.btn_fetch = PrimaryButton("🔎 Get Info")
         self.btn_fetch.clicked.connect(self._on_fetch)
         row.addWidget(self.audio_chk)
@@ -222,8 +221,8 @@ class MainWindow(QMainWindow):
         info_layout.setSpacing(10)
 
         self.info_thumb = QLabel()
+        self.info_thumb.setObjectName("thumbLarge")
         self.info_thumb.setFixedSize(160, 90)
-        self.info_thumb.setStyleSheet("background: #cbd5e1; border-radius: 6px;")
         self.info_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.info_title = QLabel("")
         self.info_title.setStyleSheet("font-weight: 700; font-size: 15px;")
@@ -411,6 +410,8 @@ class MainWindow(QMainWindow):
         return app.palette().color(QPalette.ColorRole.Window).lightness() < 128
 
     def _apply_theme(self, theme: str) -> None:
+        # The window owns the sheet: child dialogs inherit it, and re-polishing one
+        # window is about three times cheaper than re-polishing the application.
         self.setStyleSheet(cfg.stylesheet_for(theme, system_is_dark=self._system_is_dark()))
 
     def _cycle_theme(self) -> None:
@@ -435,8 +436,15 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ queue
 
     def _restore_queue(self) -> None:
-        for item in self.engine.load_queue():
-            self._add_row(item)
+        # Bulk insert with repaints suppressed: each row otherwise recalculates
+        # the container size hints, which made restoring large queues crawl.
+        self.queue_container.setUpdatesEnabled(False)
+        try:
+            for item in self.engine.load_queue():
+                self._add_row(item)
+        finally:
+            self.queue_container.setUpdatesEnabled(True)
+        self.queue_layout.activate()
         self.engine.schedule()
         self._sync_rows()
 
@@ -469,9 +477,9 @@ class MainWindow(QMainWindow):
 
         active = sum(1 for item in items.values() if item.status == "downloading")
         done = sum(1 for item in items.values() if item.status == "completed")
-        self.queue_summary.setText(
-            f"{len(items)} item(s) · {active} downloading · {done} completed" if items else "empty"
-        )
+        summary = f"{len(items)} item(s) · {active} downloading · {done} completed" if items else "empty"
+        if self.queue_summary.text() != summary:
+            self.queue_summary.setText(summary)
 
     def _notify(self, item: DownloadItem) -> None:
         if not self.settings.get("notifications", True):

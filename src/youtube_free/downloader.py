@@ -50,6 +50,14 @@ class DownloadEngine:
         self._stop_requested: set[str] = set()
         self._pause_requested: set[str] = set()
 
+        # Queue persistence is coalesced: rewriting the whole queue file for every
+        # added item blocked playlist imports for seconds.
+        self._save_lock = threading.Lock()
+        self._save_interval = 1.0
+        self._last_save = 0.0
+        self._save_pending = False
+        self._save_timer: Optional[threading.Timer] = None
+
         self.download_path = str(self.settings.get("download_path") or cfg.DOWNLOADS_DIR)
         try:
             self.max_concurrent = max(1, int(self.settings.get("max_concurrent_downloads", 3)))
@@ -507,9 +515,25 @@ class DownloadEngine:
     # ------------------------------------------------------------------ persistence
 
     def save_queue(self) -> None:
-        self._save_queue()
+        """Write the queue to disk immediately (used when the app exits)."""
+        self._save_queue(force=True)
 
-    def _save_queue(self) -> None:
+    def _save_queue(self, *, force: bool = False) -> None:
+        """Persist the queue, coalescing rapid calls into a single disk write."""
+        now = time.monotonic()
+        with self._save_lock:
+            if not force and now - self._last_save < self._save_interval:
+                self._save_pending = True
+                if self._save_timer is None:
+                    timer = threading.Timer(
+                        self._save_interval - (now - self._last_save), self._flush_pending_save
+                    )
+                    timer.daemon = True
+                    self._save_timer = timer
+                    timer.start()
+                return
+            self._last_save = now
+            self._save_pending = False
         with self._lock:
             payload = [
                 {
@@ -537,6 +561,14 @@ class DownloadEngine:
             cfg.atomic_write(cfg.QUEUE_FILE, json.dumps(payload, indent=2, ensure_ascii=False))
         except OSError:
             pass
+
+    def _flush_pending_save(self) -> None:
+        """Write a coalesced save from the debounce timer."""
+        with self._save_lock:
+            self._save_timer = None
+            pending = self._save_pending
+        if pending:
+            self._save_queue(force=True)
 
     def load_queue(self) -> list[DownloadItem]:
         """Restore the saved queue; interrupted downloads become paused."""

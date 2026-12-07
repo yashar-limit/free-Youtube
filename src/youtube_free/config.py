@@ -70,6 +70,9 @@ PALETTES = {
         "input": "#ffffff",
         "selection": "#eff6ff",
         "soft": "#f1f5f9",
+        "chip": "#dbeafe",
+        "accent_text": "#2563eb",
+        "thumb": "#cbd5e1",
     },
     "dark": {
         "bg": "#0f172a",
@@ -80,6 +83,9 @@ PALETTES = {
         "input": "#0b1424",
         "selection": "#1d4ed8",
         "soft": "#172033",
+        "chip": "#1e3a8a",
+        "accent_text": "#93c5fd",
+        "thumb": "#334155",
     },
 }
 
@@ -118,6 +124,45 @@ QProgressBar#rowProgress {{
 QProgressBar#rowProgress::chunk {{ background: #3b82f6; border-radius: 2px; }}
 QMessageBox {{ background: {bg}; }}
 QToolTip {{ background: {card}; color: {text}; border: 1px solid {border}; }}
+
+/* Widgets are styled here instead of with per-widget setStyleSheet calls:
+   every inline stylesheet used to add a style engine per widget and made
+   building rows, dialogs and repolishing the window much slower. */
+QFrame#sidebar {{ background: #0f172a; border: none; }}
+QLabel#logo {{ color: white; font-size: 20px; font-weight: 800; }}
+QPushButton#navButton {{
+    background: transparent; color: #cbd5e1; border: none; border-radius: 8px;
+    text-align: left; padding: 0 14px; font-size: 13px; font-weight: 600;
+}}
+QPushButton#navButton:hover {{ background: #1e293b; color: white; }}
+QPushButton#navButton:checked {{ background: #3b82f6; color: white; }}
+QPushButton#primary {{
+    background: #3b82f6; color: white; border: none; border-radius: 6px;
+    padding: 8px 16px; font-weight: 600;
+}}
+QPushButton#primary:hover {{ background: #2563eb; }}
+QPushButton#primary:pressed {{ background: #1d4ed8; }}
+QPushButton#primary:disabled {{ background: #cbd5e1; color: #94a3b8; }}
+QPushButton#ghost {{
+    background: transparent; color: #3b82f6; border: 1px solid #3b82f6;
+    border-radius: 6px; padding: 6px 14px; font-weight: 600;
+}}
+QPushButton#ghost:hover {{ background: {selection}; color: {accent_text}; }}
+QPushButton#ghost:pressed {{ background: {chip}; }}
+QPushButton#ghost:disabled {{ color: {muted}; border-color: {border}; }}
+QPushButton#rowClose {{
+    background: transparent; color: #9ca3af; border: none;
+    border-radius: 13px; font-size: 16px;
+}}
+QPushButton#rowClose:hover {{ background: #fee2e2; color: #dc2626; }}
+QPushButton#audioToggle {{
+    background: {soft}; border: 1px solid {border}; border-radius: 8px;
+    color: {text}; font-weight: 600; padding: 0 14px;
+}}
+QPushButton#audioToggle:checked {{ background: {chip}; color: {accent_text}; border-color: #3b82f6; }}
+QLabel#rowStatus {{ font-weight: 700; font-size: 11px; }}
+QLabel#thumb {{ background: {thumb}; border-radius: 4px; }}
+QLabel#thumbLarge {{ background: {thumb}; border-radius: 6px; }}
 """
 
 

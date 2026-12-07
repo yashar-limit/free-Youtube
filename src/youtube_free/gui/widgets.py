@@ -40,28 +40,21 @@ class Card(QFrame):
 
 
 class PrimaryButton(QPushButton):
+    """Accent button; styling lives in the application stylesheet (#primary)."""
+
     def __init__(self, text: str, parent=None):
         super().__init__(text, parent)
+        self.setObjectName("primary")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet(
-            f"QPushButton {{ background: {ACCENT}; color: white; border: none; "
-            f"border-radius: 6px; padding: 8px 16px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background: {ACCENT_HOVER}; }}"
-            f"QPushButton:pressed {{ background: #1d4ed8; }}"
-            f"QPushButton:disabled {{ background: #cbd5e1; color: #94a3b8; }}"
-        )
 
 
 class GhostButton(QPushButton):
+    """Outlined button; styling lives in the application stylesheet (#ghost)."""
+
     def __init__(self, text: str, parent=None):
         super().__init__(text, parent)
+        self.setObjectName("ghost")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet(
-            f"QPushButton {{ background: transparent; color: {ACCENT}; border: 1px solid {ACCENT}; "
-            f"border-radius: 6px; padding: 6px 14px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background: #eff6ff; color: {ACCENT_HOVER}; }}"
-            f"QPushButton:pressed {{ background: #dbeafe; }}"
-        )
 
 
 class SectionLabel(QLabel):
@@ -74,7 +67,8 @@ class SectionLabel(QLabel):
 class MetroRow(QWidget):
     """A single download row in the queue.
 
-    Updates are diffed so the 1 s refresh only touches widgets that changed.
+    Updates are diffed so the refresh only touches widgets that changed, and
+    colours come from the shared stylesheet so rows stay cheap to build.
     """
 
     def __init__(self, item, on_toggle, on_retry, on_remove, parent=None):
@@ -88,8 +82,8 @@ class MetroRow(QWidget):
         lay.setSpacing(10)
 
         self.thumb = QLabel()
+        self.thumb.setObjectName("thumb")
         self.thumb.setFixedSize(48, 27)
-        self.thumb.setStyleSheet("background: #cbd5e1; border-radius: 4px;")
         self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.thumb)
 
@@ -110,6 +104,7 @@ class MetroRow(QWidget):
         lay.addLayout(info, stretch=1)
 
         self.status = QLabel()
+        self.status.setObjectName("rowStatus")
         self.status.setMinimumWidth(84)
         self.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self.status)
@@ -127,14 +122,10 @@ class MetroRow(QWidget):
         lay.addWidget(self.retry_btn)
 
         self.remove_btn = QPushButton("×")
+        self.remove_btn.setObjectName("rowClose")
         self.remove_btn.setFixedSize(26, 26)
         self.remove_btn.setToolTip("Remove from queue")
         self.remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.remove_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #9ca3af; border: none; "
-            "border-radius: 13px; font-size: 16px; }"
-            "QPushButton:hover { background: #fee2e2; color: #dc2626; }"
-        )
         self.remove_btn.clicked.connect(lambda: on_remove(item.id))
         lay.addWidget(self.remove_btn)
 
@@ -190,9 +181,8 @@ class MetroRow(QWidget):
 
         status = item.status
         self.status.setText(status)
-        self.status.setStyleSheet(
-            f"color: {STATUS_COLORS.get(status, ACCENT)}; font-weight: 700; font-size: 11px;"
-        )
+        # Only the colour differs per status; the font comes from the stylesheet.
+        self.status.setStyleSheet(f"color: {STATUS_COLORS.get(status, ACCENT)};")
         if status in ("downloading", "queued"):
             self.btn.setText("⏸")
             self.btn.setEnabled(True)
