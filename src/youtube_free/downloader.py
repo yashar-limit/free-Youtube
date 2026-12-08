@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -85,11 +86,15 @@ class DownloadEngine:
         except (TypeError, ValueError):
             self.max_concurrent = 3
         try:
-            self.fragment_concurrency = max(1, int(self.settings.get("fragment_concurrency", 4)))
+            self.fragment_concurrency = max(1, int(self.settings.get("fragment_concurrency", 8)))
         except (TypeError, ValueError):
-            self.fragment_concurrency = 4
+            self.fragment_concurrency = 8
 
         self.cookies_file: Optional[str] = str(cfg.COOKIES_FILE) if cfg.COOKIES_FILE.exists() else None
+        # Metadata is expensive to fetch (yt-dlp + network round trips); cache it
+        # per URL for the lifetime of the engine so reopening the same link is
+        # instant.
+        self._info_cache: dict[str, MediaInfo] = {}
         cfg.ensure_dirs(self.download_path)
 
     # ------------------------------------------------------------------ helpers
@@ -123,6 +128,10 @@ class DownloadEngine:
             self.max_concurrent = max(1, int(self.settings.get("max_concurrent_downloads", 3)))
         except (TypeError, ValueError):
             self.max_concurrent = 3
+        try:
+            self.fragment_concurrency = max(1, int(self.settings.get("fragment_concurrency", 8)))
+        except (TypeError, ValueError):
+            self.fragment_concurrency = 8
         cfg.ensure_dirs(self.download_path)
         self.schedule()
 
@@ -214,6 +223,7 @@ class DownloadEngine:
             "fragment_retries": max(1, item.max_retries),
             "socket_timeout": 30,
             "concurrent_fragment_downloads": self.fragment_concurrency,
+            "http_chunk_size": 10 * 1024 * 1024,
             "writethumbnail": embed_thumbnail,
             "progress_hooks": [lambda data: self._progress_hook(item.id, data)],
             "postprocessor_hooks": [lambda data: self._postprocessor_hook(item.id, data)],
@@ -225,6 +235,11 @@ class DownloadEngine:
             opts["writesubtitles"] = True
             opts["subtitleslangs"] = list(langs)
             opts["subtitlesformat"] = "srt/best"
+        # aria2c is dramatically faster than yt-dlp's built-in downloader when
+        # it is available (multi-connection, segmented downloads).
+        if shutil.which("aria2c"):
+            opts["external_downloader"] = "aria2c"
+            opts["external_downloader_args"] = ["-x", "16", "-s", "16", "-k", "1M"]
         if self.cookies_file and Path(self.cookies_file).exists():
             opts["cookiefile"] = self.cookies_file
         return opts
@@ -233,14 +248,29 @@ class DownloadEngine:
 
     def fetch_info(self, url: str) -> MediaInfo:
         """Fetch metadata for a URL without downloading."""
-        opts = {"quiet": True, "no_warnings": True, "extract_flat": False, "socket_timeout": 30}
+        with self._lock:
+            cached = self._info_cache.get(url)
+        if cached is not None:
+            return cached
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": False,
+            "socket_timeout": 20,
+            "skip_download": True,
+            "writethumbnail": False,
+            "writesubtitles": False,
+        }
         if self.cookies_file and Path(self.cookies_file).exists():
             opts["cookiefile"] = self.cookies_file
         with _ytdlp().YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if not info:
             raise _ytdlp_errors()[1](f"No media found at {url}")
-        return self._info_to_media(info)
+        media = self._info_to_media(info)
+        with self._lock:
+            self._info_cache[url] = media
+        return media
 
     def search(self, query: str, limit: int = 10) -> list[MediaInfo]:
         """Search YouTube and return flat results (no network work outside this call)."""
@@ -248,7 +278,7 @@ class DownloadEngine:
             "quiet": True,
             "no_warnings": True,
             "extract_flat": True,
-            "socket_timeout": 30,
+            "socket_timeout": 20,
             "playlist_items": f"1-{max(1, limit)}",
         }
         with _ytdlp().YoutubeDL(opts) as ydl:

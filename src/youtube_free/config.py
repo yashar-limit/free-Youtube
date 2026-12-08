@@ -43,7 +43,7 @@ DEFAULT_SETTINGS = {
     "embed_subtitles": False,
     "subtitle_langs": ["en"],
     "max_concurrent_downloads": 3,
-    "fragment_concurrency": 4,
+    "fragment_concurrency": 8,
     "notifications": True,
     "minimize_to_tray": True,
     "window_geometry": None,

@@ -100,8 +100,8 @@ class InfoFetchTask(_BackgroundTask):
                 data = cached
             else:
                 try:
-                    with urllib.request.urlopen(info.thumbnail, timeout=10) as response:
-                        data = response.read(2 * 1024 * 1024)
+                    with urllib.request.urlopen(info.thumbnail, timeout=5) as response:
+                        data = response.read(1 * 1024 * 1024)
                     THUMB_CACHE[info.thumbnail] = data
                 except Exception:  # noqa: BLE001 - thumbnail is optional
                     data = None
