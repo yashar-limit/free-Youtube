@@ -9,8 +9,8 @@ import threading
 import urllib.request
 import uuid
 
-from PyQt6.QtCore import QByteArray, QObject, QPointF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap, QPolygonF
+from PyQt6.QtCore import QByteArray, QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QKeySequence, QPalette, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -23,13 +23,11 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QStackedWidget,
-    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -37,27 +35,11 @@ from PyQt6.QtWidgets import (
 from .. import config as cfg
 from ..downloader import DownloadEngine
 from ..models import DownloadItem, MediaInfo
+from .tray import Tray, app_icon, tray_supported
 from .widgets import Card, GhostButton, PrimaryButton, SectionLabel, VirtualQueue
 
 PAGES = {"dashboard": 0, "search": 1, "queue": 2, "settings": 3}
 THUMB_CACHE: dict[str, bytes] = {}
-
-
-def app_icon() -> QIcon:
-    """A small drawn icon: no image file to ship, no icon theme to depend on."""
-    pixmap = QPixmap(64, 64)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#ef4444"))
-    painter.drawRoundedRect(2, 2, 60, 60, 14, 14)
-    painter.setBrush(QColor("#ffffff"))
-    painter.drawPolygon(
-        QPolygonF([QPointF(26, 19), QPointF(26, 45), QPointF(47, 32)])
-    )
-    painter.end()
-    return QIcon(pixmap)
 
 
 class _BackgroundTask(QObject):
@@ -156,7 +138,7 @@ class MainWindow(QMainWindow):
         self._search_thread: SearchTask | None = None
         self._geometry: str | None = None
         self._force_quit = False
-        self._tray: QSystemTrayIcon | None = None
+        self._tray: Tray | None = None
         self._tray_hint_shown = False
         self._window_state = "normal"
 
@@ -188,43 +170,37 @@ class MainWindow(QMainWindow):
         self._timer.setInterval(200)
         self._timer.timeout.connect(self._sync_rows)
         self._timer.start()
+        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.quit_from_tray)
         self._build_tray()
 
     # ------------------------------------------------------------------ tray
 
     def _build_tray(self) -> None:
         """Close-to-tray: the window hides, downloads and the app keep running."""
-        if not QSystemTrayIcon.isSystemTrayAvailable():
+        tray = Tray(cfg.APP_DISPLAY_NAME, self)
+        if not tray.start():
             return
-        self._tray = QSystemTrayIcon(app_icon(), self)
-        self._tray.setToolTip(cfg.APP_DISPLAY_NAME)
-        menu = QMenu()
-        menu.addAction("Show window").triggered.connect(self.restore_from_tray)
-        menu.addSeparator()
-        menu.addAction("Quit").triggered.connect(self.quit_from_tray)
-        self._tray.setContextMenu(menu)
-        self._tray.activated.connect(self._on_tray_activated)
-        self._tray.setVisible(bool(self.settings.get("minimize_to_tray", True)))
+        tray.activated.connect(self._toggle_from_tray)
+        tray.show_requested.connect(self.restore_from_tray)
+        tray.quit_requested.connect(self.quit_from_tray)
+        self._tray = tray
+        tray.set_visible(bool(self.settings.get("minimize_to_tray", True)))
         # Qt quits when the last window is hidden, which would end the app as
         # soon as the window goes to the tray. Quitting is explicit instead.
         app = QApplication.instance()
         if app is not None:
             app.setQuitOnLastWindowClosed(False)
 
-    def _on_tray_activated(self, reason) -> None:
-        if reason in (
-            QSystemTrayIcon.ActivationReason.Trigger,
-            QSystemTrayIcon.ActivationReason.DoubleClick,
-        ):
-            if self.isVisible() and not self.isMinimized():
-                self.hide_to_tray()
-            else:
-                self.restore_from_tray()
+    def _toggle_from_tray(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide_to_tray()
+        else:
+            self.restore_from_tray()
 
     def hide_to_tray(self) -> None:
         """Hide the window but keep the process (and the downloads) alive."""
         if self._tray is not None:
-            self._tray.setVisible(True)
+            self._tray.set_visible(True)
         self._window_state = (
             "fullscreen" if self.isFullScreen() else "maximized" if self.isMaximized() else "normal"
         )
@@ -232,12 +208,7 @@ class MainWindow(QMainWindow):
         self.hide()
         if self._tray is not None and not self._tray_hint_shown:
             self._tray_hint_shown = True
-            self._tray.showMessage(
-                cfg.APP_DISPLAY_NAME,
-                "Still running in the tray. Click the icon to reopen it.",
-                QSystemTrayIcon.MessageIcon.Information,
-                4000,
-            )
+            self._tray.show_message("Still running in the tray. Click the icon to reopen it.")
 
     def restore_from_tray(self) -> None:
         if self._window_state == "fullscreen":
@@ -251,7 +222,7 @@ class MainWindow(QMainWindow):
 
     def quit_from_tray(self) -> None:
         if self._tray is not None:
-            self._tray.hide()
+            self._tray.close()
         self._force_quit = True
         self.close()
 
@@ -312,6 +283,13 @@ class MainWindow(QMainWindow):
         theme_btn.setFixedHeight(34)
         theme_btn.clicked.connect(self._cycle_theme)
         layout.addWidget(theme_btn)
+
+        # The window hides into the tray when closed, so quitting needs its own
+        # button (and Ctrl+Q) that is reachable from the window itself.
+        quit_btn = GhostButton("Quit")
+        quit_btn.setFixedHeight(34)
+        quit_btn.clicked.connect(self.quit_from_tray)
+        layout.addWidget(quit_btn)
         return sidebar
 
     def _page_dashboard(self) -> QWidget:
@@ -527,7 +505,7 @@ class MainWindow(QMainWindow):
 
         self.chk_tray = QCheckBox("Keep running in the tray when the window is closed")
         self.chk_tray.setChecked(bool(self.settings.get("minimize_to_tray", True)))
-        self.chk_tray.setEnabled(QSystemTrayIcon.isSystemTrayAvailable())
+        self.chk_tray.setEnabled(tray_supported())
         card_layout.addWidget(self.chk_tray)
 
         save_btn = PrimaryButton("Save Settings")
@@ -780,7 +758,7 @@ class MainWindow(QMainWindow):
         self.settings["notifications"] = self.chk_notif.isChecked()
         self.settings["minimize_to_tray"] = self.chk_tray.isChecked()
         if self._tray is not None:
-            self._tray.setVisible(self.settings["minimize_to_tray"])
+            self._tray.set_visible(self.settings["minimize_to_tray"])
         self.engine.apply_settings(self.settings)
         cfg.save_settings(self.settings)
         QMessageBox.information(self, "Settings", "Settings saved.")
