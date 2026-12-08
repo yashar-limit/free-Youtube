@@ -45,6 +45,7 @@ DEFAULT_SETTINGS = {
     "max_concurrent_downloads": 3,
     "fragment_concurrency": 4,
     "notifications": True,
+    "minimize_to_tray": True,
     "window_geometry": None,
 }
 

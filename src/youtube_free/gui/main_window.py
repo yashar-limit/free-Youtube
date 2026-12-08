@@ -9,8 +9,8 @@ import threading
 import urllib.request
 import uuid
 
-from PyQt6.QtCore import QByteArray, QObject, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QPalette, QPixmap
+from PyQt6.QtCore import QByteArray, QObject, QPointF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap, QPolygonF
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -23,11 +23,13 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +41,23 @@ from .widgets import Card, GhostButton, PrimaryButton, SectionLabel, VirtualQueu
 
 PAGES = {"dashboard": 0, "search": 1, "queue": 2, "settings": 3}
 THUMB_CACHE: dict[str, bytes] = {}
+
+
+def app_icon() -> QIcon:
+    """A small drawn icon: no image file to ship, no icon theme to depend on."""
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#ef4444"))
+    painter.drawRoundedRect(2, 2, 60, 60, 14, 14)
+    painter.setBrush(QColor("#ffffff"))
+    painter.drawPolygon(
+        QPolygonF([QPointF(26, 19), QPointF(26, 45), QPointF(47, 32)])
+    )
+    painter.end()
+    return QIcon(pixmap)
 
 
 class _BackgroundTask(QObject):
@@ -136,8 +155,13 @@ class MainWindow(QMainWindow):
         self._fetch_thread: InfoFetchTask | None = None
         self._search_thread: SearchTask | None = None
         self._geometry: str | None = None
+        self._force_quit = False
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_hint_shown = False
+        self._window_state = "normal"
 
         self.setWindowTitle(cfg.APP_DISPLAY_NAME)
+        self.setWindowIcon(app_icon())
         self.resize(1100, 720)
         # Apply the stylesheet before building the tree: children then pick it up
         # when they are created instead of forcing a second full re-polish.
@@ -164,6 +188,72 @@ class MainWindow(QMainWindow):
         self._timer.setInterval(200)
         self._timer.timeout.connect(self._sync_rows)
         self._timer.start()
+        self._build_tray()
+
+    # ------------------------------------------------------------------ tray
+
+    def _build_tray(self) -> None:
+        """Close-to-tray: the window hides, downloads and the app keep running."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self._tray = QSystemTrayIcon(app_icon(), self)
+        self._tray.setToolTip(cfg.APP_DISPLAY_NAME)
+        menu = QMenu()
+        menu.addAction("Show window").triggered.connect(self.restore_from_tray)
+        menu.addSeparator()
+        menu.addAction("Quit").triggered.connect(self.quit_from_tray)
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(self._on_tray_activated)
+        self._tray.setVisible(bool(self.settings.get("minimize_to_tray", True)))
+        # Qt quits when the last window is hidden, which would end the app as
+        # soon as the window goes to the tray. Quitting is explicit instead.
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(False)
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if self.isVisible() and not self.isMinimized():
+                self.hide_to_tray()
+            else:
+                self.restore_from_tray()
+
+    def hide_to_tray(self) -> None:
+        """Hide the window but keep the process (and the downloads) alive."""
+        if self._tray is not None:
+            self._tray.setVisible(True)
+        self._window_state = (
+            "fullscreen" if self.isFullScreen() else "maximized" if self.isMaximized() else "normal"
+        )
+        self._remember_geometry()
+        self.hide()
+        if self._tray is not None and not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self._tray.showMessage(
+                cfg.APP_DISPLAY_NAME,
+                "Still running in the tray. Click the icon to reopen it.",
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
+
+    def restore_from_tray(self) -> None:
+        if self._window_state == "fullscreen":
+            self.showFullScreen()
+        elif self._window_state == "maximized":
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_from_tray(self) -> None:
+        if self._tray is not None:
+            self._tray.hide()
+        self._force_quit = True
+        self.close()
 
     # ------------------------------------------------------------------ UI setup
 
@@ -435,6 +525,11 @@ class MainWindow(QMainWindow):
         self.chk_notif.setChecked(bool(self.settings.get("notifications", True)))
         card_layout.addWidget(self.chk_notif)
 
+        self.chk_tray = QCheckBox("Keep running in the tray when the window is closed")
+        self.chk_tray.setChecked(bool(self.settings.get("minimize_to_tray", True)))
+        self.chk_tray.setEnabled(QSystemTrayIcon.isSystemTrayAvailable())
+        card_layout.addWidget(self.chk_tray)
+
         save_btn = PrimaryButton("Save Settings")
         save_btn.clicked.connect(self._save_settings)
         card_layout.addWidget(save_btn, alignment=Qt.AlignmentFlag.AlignLeft)
@@ -683,6 +778,9 @@ class MainWindow(QMainWindow):
         self.settings["embed_thumbnail"] = self.chk_thumb.isChecked()
         self.settings["embed_subtitles"] = self.chk_subs.isChecked()
         self.settings["notifications"] = self.chk_notif.isChecked()
+        self.settings["minimize_to_tray"] = self.chk_tray.isChecked()
+        if self._tray is not None:
+            self._tray.setVisible(self.settings["minimize_to_tray"])
         self.engine.apply_settings(self.settings)
         cfg.save_settings(self.settings)
         QMessageBox.information(self, "Settings", "Settings saved.")
@@ -698,19 +796,36 @@ class MainWindow(QMainWindow):
         except (ValueError, TypeError):
             pass
 
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        # Snapshot the geometry while the window still has its real state
-        # (maximised vs normal), then close right away. Persisting does an atomic
-        # write plus fsync (~20 ms for a large queue) and must not leave a frozen
-        # window behind, so it runs from persist() after the event loop returns.
+    def _remember_geometry(self) -> None:
         try:
             self._geometry = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
         except (ValueError, TypeError):
             self._geometry = None
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        # The close button hides the window into the tray, so downloads keep
+        # going and the app can be reopened from the tray icon.
+        if (
+            self._tray is not None
+            and not self._force_quit
+            and bool(self.settings.get("minimize_to_tray", True))
+        ):
+            event.ignore()
+            self.hide_to_tray()
+            return
+        # Snapshot the geometry while the window still has its real state
+        # (maximised vs normal), then close right away. Persisting does an atomic
+        # write plus fsync (~20 ms for a large queue) and must not leave a frozen
+        # window behind, so it runs from persist() after the event loop returns.
+        if self.isVisible():
+            self._remember_geometry()
         self._timer.stop()
         self._boot_timer.stop()
         self._start_timer.stop()
         super().closeEvent(event)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def persist(self) -> None:
         """Save the geometry, the queue and the settings once the window is gone."""
