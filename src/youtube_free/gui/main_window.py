@@ -5,10 +5,11 @@ from __future__ import annotations
 import base64
 import shutil
 import subprocess
+import threading
 import urllib.request
 import uuid
 
-from PyQt6.QtCore import QByteArray, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QByteArray, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QPalette, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -40,7 +41,41 @@ PAGES = {"dashboard": 0, "search": 1, "queue": 2, "settings": 3}
 THUMB_CACHE: dict[str, bytes] = {}
 
 
-class InfoFetchThread(QThread):
+class _BackgroundTask(QObject):
+    """Runs a blocking call on a daemon thread and reports back by signal.
+
+    A QThread cannot be left running when the window closes: destroying it
+    aborts the process ("QThread: Destroyed while thread is still running"),
+    which kept a dead window around, and waiting for it froze the close for as
+    long as the network call took. A daemon thread has neither problem.
+    """
+
+    finished = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._guard, name=f"{type(self).__name__}-{id(self):x}", daemon=True
+        )
+        self._thread.start()
+
+    def isRunning(self) -> bool:  # noqa: N802 - mirrors the QThread API used here
+        return self._thread is not None and self._thread.is_alive()
+
+    def _guard(self) -> None:
+        try:
+            self.run()
+        finally:
+            self.finished.emit()
+
+    def run(self) -> None:
+        raise NotImplementedError
+
+
+class InfoFetchTask(_BackgroundTask):
     """Fetches metadata and the thumbnail off the GUI thread."""
 
     loaded = pyqtSignal(object, object)  # MediaInfo, thumbnail bytes | None
@@ -72,7 +107,7 @@ class InfoFetchThread(QThread):
         self.loaded.emit(info, data)
 
 
-class SearchThread(QThread):
+class SearchTask(_BackgroundTask):
     loaded = pyqtSignal(list)
     failed = pyqtSignal(str)
 
@@ -98,8 +133,9 @@ class MainWindow(QMainWindow):
         self._notified: set[str] = set()
         self._results: list[MediaInfo] = []
         self._current_info: MediaInfo | None = None
-        self._fetch_thread: InfoFetchThread | None = None
-        self._search_thread: SearchThread | None = None
+        self._fetch_thread: InfoFetchTask | None = None
+        self._search_thread: SearchTask | None = None
+        self._geometry: str | None = None
 
         self.setWindowTitle(cfg.APP_DISPLAY_NAME)
         self.resize(1100, 720)
@@ -162,11 +198,14 @@ class MainWindow(QMainWindow):
         layout.addSpacing(8)
 
         self.nav_buttons: dict[str, QPushButton] = {}
+        # Text-only labels: colour emoji (📊, ⬇, ⚙, ⏸, ⟳ …) make Qt load the
+        # ~10 MB Noto Color Emoji font on the first paint, which delayed showing
+        # the window by ~280 ms and slowed every repaint by ~1 ms.
         for name, text in (
-            ("dashboard", "📊  Dashboard"),
-            ("search", "🔍  Search"),
-            ("queue", "⬇  Queue"),
-            ("settings", "⚙  Settings"),
+            ("dashboard", "Dashboard"),
+            ("search", "Search"),
+            ("queue", "Queue"),
+            ("settings", "Settings"),
         ):
             button = QPushButton(text)
             button.setObjectName("navButton")
@@ -179,7 +218,7 @@ class MainWindow(QMainWindow):
         self.nav_buttons["dashboard"].setChecked(True)
         layout.addStretch()
 
-        theme_btn = GhostButton("🌓  Theme")
+        theme_btn = GhostButton("Theme")
         theme_btn.setFixedHeight(34)
         theme_btn.clicked.connect(self._cycle_theme)
         layout.addWidget(theme_btn)
@@ -209,12 +248,12 @@ class MainWindow(QMainWindow):
         card_layout.addWidget(self.url_input)
 
         row = QHBoxLayout()
-        self.audio_chk = QPushButton("🎵 Audio only")
+        self.audio_chk = QPushButton("Audio only")
         self.audio_chk.setObjectName("audioToggle")
         self.audio_chk.setCheckable(True)
         self.audio_chk.setCursor(Qt.CursorShape.PointingHandCursor)
         self.audio_chk.setFixedHeight(40)
-        self.btn_fetch = PrimaryButton("🔎 Get Info")
+        self.btn_fetch = PrimaryButton("Get Info")
         self.btn_fetch.clicked.connect(self._on_fetch)
         row.addWidget(self.audio_chk)
         row.addWidget(self.btn_fetch)
@@ -247,8 +286,8 @@ class MainWindow(QMainWindow):
         info_layout.addLayout(info_row)
 
         dl_row = QHBoxLayout()
-        self.btn_dl_video = PrimaryButton("⬇  Download Video")
-        self.btn_dl_audio = PrimaryButton("⬇  Download Audio")
+        self.btn_dl_video = PrimaryButton("Download Video")
+        self.btn_dl_audio = PrimaryButton("Download Audio")
         self.btn_dl_video.clicked.connect(lambda: self._on_download(False))
         self.btn_dl_audio.clicked.connect(lambda: self._on_download(True))
         dl_row.addWidget(self.btn_dl_video)
@@ -279,7 +318,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.search_input)
 
         btn_row = QHBoxLayout()
-        self.btn_search_go = PrimaryButton("🔎 Search")
+        self.btn_search_go = PrimaryButton("Search")
         self.btn_search_go.clicked.connect(self._on_search)
         btn_row.addWidget(self.btn_search_go)
         btn_row.addStretch()
@@ -288,7 +327,7 @@ class MainWindow(QMainWindow):
         self.search_results = QListWidget()
         layout.addWidget(self.search_results, stretch=1)
 
-        self.btn_dl_sel = PrimaryButton("⬇  Download Selected")
+        self.btn_dl_sel = PrimaryButton("Download Selected")
         self.btn_dl_sel.setEnabled(False)
         self.btn_dl_sel.clicked.connect(self._on_download_selected)
         layout.addWidget(self.btn_dl_sel)
@@ -325,7 +364,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.queue_scroll, stretch=1)
 
         ctrl = QHBoxLayout()
-        self.btn_clear = GhostButton("🗑  Clear Finished")
+        self.btn_clear = GhostButton("Clear Finished")
         self.btn_clear.clicked.connect(self._clear_finished)
         ctrl.addWidget(self.btn_clear)
         ctrl.addStretch()
@@ -396,7 +435,7 @@ class MainWindow(QMainWindow):
         self.chk_notif.setChecked(bool(self.settings.get("notifications", True)))
         card_layout.addWidget(self.chk_notif)
 
-        save_btn = PrimaryButton("💾  Save Settings")
+        save_btn = PrimaryButton("Save Settings")
         save_btn.clicked.connect(self._save_settings)
         card_layout.addWidget(save_btn, alignment=Qt.AlignmentFlag.AlignLeft)
 
@@ -504,7 +543,7 @@ class MainWindow(QMainWindow):
             return
         self.btn_fetch.setEnabled(False)
         self.btn_fetch.setText("Fetching…")
-        self._fetch_thread = InfoFetchThread(self.engine, url, self)
+        self._fetch_thread = InfoFetchTask(self.engine, url, self)
         self._fetch_thread.loaded.connect(self._on_fetch_done)
         self._fetch_thread.failed.connect(self._on_fetch_error)
         self._fetch_thread.finished.connect(self._reset_fetch_button)
@@ -512,7 +551,7 @@ class MainWindow(QMainWindow):
 
     def _reset_fetch_button(self) -> None:
         self.btn_fetch.setEnabled(True)
-        self.btn_fetch.setText("🔎 Get Info")
+        self.btn_fetch.setText("Get Info")
 
     def _on_fetch_done(self, info: MediaInfo, thumb: object) -> None:
         self._current_info = info
@@ -576,7 +615,7 @@ class MainWindow(QMainWindow):
             return
         self.btn_search_go.setEnabled(False)
         self.btn_search_go.setText("Searching…")
-        self._search_thread = SearchThread(self.engine, query, self)
+        self._search_thread = SearchTask(self.engine, query, self)
         self._search_thread.loaded.connect(self._on_search_done)
         self._search_thread.failed.connect(self._on_search_error)
         self._search_thread.finished.connect(self._reset_search_button)
@@ -584,7 +623,7 @@ class MainWindow(QMainWindow):
 
     def _reset_search_button(self) -> None:
         self.btn_search_go.setEnabled(True)
-        self.btn_search_go.setText("🔎 Search")
+        self.btn_search_go.setText("Search")
 
     def _on_search_done(self, results: list) -> None:
         self._results = list(results)
@@ -660,25 +699,25 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        # Read the geometry before hiding (hide() resets the window state to
-        # normal, which would forget a maximised window), then take the window off
-        # screen before persisting: writing the queue does an atomic write plus
-        # fsync (~20 ms for a large queue) and it must not look like a frozen
-        # window on the way out.
+        # Snapshot the geometry while the window still has its real state
+        # (maximised vs normal), then close right away. Persisting does an atomic
+        # write plus fsync (~20 ms for a large queue) and must not leave a frozen
+        # window behind, so it runs from persist() after the event loop returns.
         try:
-            geometry = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
+            self._geometry = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
         except (ValueError, TypeError):
-            geometry = None
-        self.hide()
-        QApplication.processEvents()
-        if geometry is not None:
-            self.settings["window_geometry"] = geometry
+            self._geometry = None
         self._timer.stop()
         self._boot_timer.stop()
         self._start_timer.stop()
+        super().closeEvent(event)
+
+    def persist(self) -> None:
+        """Save the geometry, the queue and the settings once the window is gone."""
+        if self._geometry:
+            self.settings["window_geometry"] = self._geometry
         self.engine.save_queue()
         cfg.save_settings(self.settings)
-        super().closeEvent(event)
 
 
 def prefill_urls(window: MainWindow, urls: list[str]) -> None:

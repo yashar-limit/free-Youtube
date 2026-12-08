@@ -114,12 +114,12 @@ class MetroRow(QWidget):
         self.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self.status)
 
-        self.btn = GhostButton("⏸")
+        self.btn = GhostButton("▶")
         self.btn.setFixedSize(32, 32)
         self.btn.clicked.connect(self._click_toggle)
         lay.addWidget(self.btn)
 
-        self.retry_btn = GhostButton("⟳")
+        self.retry_btn = GhostButton("↻")
         self.retry_btn.setFixedSize(30, 30)
         self.retry_btn.setToolTip("Retry download")
         self.retry_btn.hide()
@@ -135,6 +135,8 @@ class MetroRow(QWidget):
         lay.addWidget(self.remove_btn)
 
         self._state: tuple | None = None
+        self._status_shown: str | None = None
+        self._metrics: QFontMetrics | None = None
         if item is not None:
             self.update_from_item(item)
 
@@ -158,11 +160,13 @@ class MetroRow(QWidget):
         """Point this row at *item* (used when a virtual row is recycled)."""
         self.item = item
         self._state = None
+        self._status_shown = None
         self.update_from_item(item)
 
     def _elided(self, text: str, width: int = 380) -> str:
-        metrics = QFontMetrics(self.title.font())
-        return metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
+        if self._metrics is None:
+            self._metrics = QFontMetrics(self.title.font())
+        return self._metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
 
     def _subtitle(self) -> str:
         item = self.item
@@ -208,10 +212,13 @@ class MetroRow(QWidget):
 
         status = item.status
         self.status.setText(status)
-        # Only the colour differs per status; the font comes from the stylesheet.
-        self.status.setStyleSheet(f"color: {STATUS_COLORS.get(status, ACCENT)};")
+        # Recolouring the label re-polishes it, so only do it when the status
+        # actually changes (⏸/⟳ used to pull in the colour-emoji font here).
+        if status != self._status_shown:
+            self._status_shown = status
+            self.status.setStyleSheet(f"color: {STATUS_COLORS.get(status, ACCENT)};")
         if status in ("downloading", "queued"):
-            self.btn.setText("⏸")
+            self.btn.setText("Ⅱ")
             self.btn.setEnabled(True)
             self.btn.setToolTip("Pause")
         elif status == "paused":

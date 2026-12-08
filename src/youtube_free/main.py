@@ -58,7 +58,10 @@ def _run_gui(urls: list[str], settings: dict) -> int:
     try:
         return app.exec()
     finally:
-        cfg.save_settings(settings)
+        # The window is already gone at this point, so the queue write (which
+        # does an fsync) can no longer be seen as a frozen window or keep a
+        # closed app alive in the taskbar.
+        window.persist()
 
 
 def main(argv: list[str] | None = None) -> int:
